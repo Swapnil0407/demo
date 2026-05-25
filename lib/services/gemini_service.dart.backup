@@ -1,0 +1,710 @@
+/// Gemini AI Service — ENHANCED image analysis for crop/soil detection.
+/// Best-in-class accuracy: double-verification, strict prompts, confidence filtering.
+/// Free tier: 1,500 requests/day on Google AI Studio.
+/// Web support: Uses Firebase Cloud Functions backend proxy to bypass CORS restrictions.
+library;
+
+import 'dart:convert';
+import 'dart:developer' as developer;
+import 'dart:typed_data';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:google_generative_ai/google_generative_ai.dart';
+import '../utils/constants.dart';
+import 'backend_api_service.dart';
+void _log(String tag, String msg) => developer.log(msg, name: 'Gemini.$tag');
+
+class GeminiService {
+  // Singleton
+  static final GeminiService _instance = GeminiService._internal();
+  factory GeminiService() => _instance;
+  GeminiService._internal();
+
+  GenerativeModel? _model;
+  String _activeModel = '';
+
+  /// Models to try in order — best vision accuracy first.
+  static const _modelChain = [
+    'gemini-2.5-flash',
+    'gemini-2.5-pro',
+    'gemini-2.0-flash',
+  ];
+
+  /// Max retries for rate-limit (429) errors per model.
+  static const _maxRetries = 3;
+  static const _retryDelay = Duration(seconds: 3);
+
+  // ────────────────── Initialisation ────────────────────────────────
+
+  void initialize([String? modelName]) {
+    final key = AppConstants.geminiApiKey;
+    if (key.isEmpty || key == 'YOUR_GEMINI_API_KEY') {
+      throw Exception(
+        'Gemini API key not configured.\n'
+        'Get a free key at https://aistudio.google.com/apikey\n'
+        'Then set it in lib/utils/constants.dart → geminiApiKey',
+      );
+    }
+
+    final name = modelName ?? AppConstants.geminiModel;
+    _model = GenerativeModel(
+      model: name,
+      apiKey: key,
+      generationConfig: GenerationConfig(
+        temperature: 0.05,   // ULTRA-LOW temperature = maximum accuracy, minimal creativity
+        topK: 10,            // Even narrower token selection = highest precision
+        topP: 0.7,           // Tighter focused sampling
+        maxOutputTokens: 2048,
+      ),
+    );
+    _activeModel = name;
+    _log('init', 'Model "$name" ready (maximum-accuracy mode)');  
+  }
+
+  // ────────────────── Public API ────────────────────────────────────
+
+  /// Analyse an image with DOUBLE VERIFICATION for best accuracy.
+  ///
+  /// Pass 1: Full analysis with detailed prompt.
+  /// Pass 2: Quick verification pass — confirms type & name.
+  /// If both passes agree → high confidence result.
+  /// If they disagree → re-analyze with stricter prompt.
+  Future<Map<String, dynamic>> analyzeCropOrSoil(Uint8List imageBytes) async {
+    if (_model == null) initialize();
+
+    // ── Image quality guard ──
+    if (imageBytes.length < 5000) {
+      throw Exception(
+        'Image too small (${imageBytes.length} bytes). '
+        'Please use a clearer, higher-resolution photo.',
+      );
+    }
+    if (imageBytes.length < 20000) {
+      _log('quality', 'WARNING: Very small image (${imageBytes.length} bytes). Results may be less accurate.');
+    }
+
+    Exception? lastError;
+
+    // Try primary model first
+    try {
+      return await _callWithRetry(imageBytes);
+    } catch (e) {
+      _log('call', 'Primary model "$_activeModel" failed: $e');
+      lastError = e is Exception ? e : Exception(e.toString());
+    }
+
+    // Fallback chain
+    for (final fallback in _modelChain) {
+      if (fallback == _activeModel) continue;
+      try {
+        _log('call', 'Trying fallback model "$fallback"');
+        initialize(fallback);
+        return await _callWithRetry(imageBytes);
+      } catch (e) {
+        _log('call', 'Fallback "$fallback" failed: $e');
+        lastError = e is Exception ? e : Exception(e.toString());
+      }
+    }
+
+    throw lastError ?? Exception('All Gemini models failed');
+  }
+
+  Future<Map<String, dynamic>> _callWithRetry(Uint8List imageBytes) async {
+    for (int attempt = 0; attempt <= _maxRetries; attempt++) {
+      try {
+        // Double-verification for maximum accuracy (worth the API cost)
+        return await _analyzeWithVerification(imageBytes);
+      } catch (e) {
+        final msg = e.toString().toLowerCase();
+        // More precise rate limit detection
+        final isRateLimit = msg.contains('429') ||
+            msg.contains('rate limit') ||
+            msg.contains('quota exceeded') ||
+            msg.contains('resource has been exhausted') ||
+            msg.contains('too many requests');
+        if (isRateLimit && attempt < _maxRetries) {
+          final wait = _retryDelay * (attempt + 1);
+          _log('retry',
+              'Rate limited, waiting ${wait.inSeconds}s (attempt ${attempt + 1}/$_maxRetries)');
+          await Future.delayed(wait);
+          continue;
+        }
+        _log('error', 'API call failed: $e');
+        rethrow;
+      }
+    }
+    throw Exception('Max retries exceeded');
+  }
+
+  // ────────────── Single-Pass Analysis (quota-friendly) ────────────
+
+  /// Single detailed analysis — saves API quota by using 1 call instead of 2-3.
+  Future<Map<String, dynamic>> _analyzeSinglePass(Uint8List imageBytes) async {
+    _log('analyze', '── Single-pass analysis ──');
+    final result = await _callModel(imageBytes, _buildDetailedPrompt());
+    result['verified'] = false;
+    _validateFields(result);
+    _log('analyze', '✅ Result: "${result['name']}" (conf=${result['confidence']})');
+    return result;
+  }
+
+  /// Public method: analyse an image with a CUSTOM prompt.
+  /// Uses the same retry + model-fallback chain as analyzeCropOrSoil.
+  Future<Map<String, dynamic>> analyzeWithPrompt(
+      Uint8List imageBytes, String prompt) async {
+    if (_model == null) initialize();
+
+    if (imageBytes.length < 5000) {
+      throw Exception('Image too small (${imageBytes.length} bytes).');
+    }
+
+    Exception? lastError;
+
+    // Primary model
+    try {
+      return await _callWithCustomPromptRetry(imageBytes, prompt);
+    } catch (e) {
+      _log('custom', 'Primary model "$_activeModel" failed: $e');
+      lastError = e is Exception ? e : Exception(e.toString());
+    }
+
+    // Fallback chain
+    for (final fallback in _modelChain) {
+      if (fallback == _activeModel) continue;
+      try {
+        _log('custom', 'Trying fallback model "$fallback"');
+        initialize(fallback);
+        return await _callWithCustomPromptRetry(imageBytes, prompt);
+      } catch (e) {
+        _log('custom', 'Fallback "$fallback" failed: $e');
+        lastError = e is Exception ? e : Exception(e.toString());
+      }
+    }
+
+    throw lastError ?? Exception('All Gemini models failed');
+  }
+
+  Future<Map<String, dynamic>> _callWithCustomPromptRetry(
+      Uint8List imageBytes, String prompt) async {
+    for (int attempt = 0; attempt <= _maxRetries; attempt++) {
+      try {
+        return await _callModel(imageBytes, prompt);
+      } catch (e) {
+        final msg = e.toString().toLowerCase();
+        final isRateLimit = msg.contains('429') ||
+            msg.contains('rate') ||
+            msg.contains('quota') ||
+            msg.contains('resource has been exhausted') ||
+            msg.contains('too many requests');
+        if (isRateLimit && attempt < _maxRetries) {
+          final wait = _retryDelay * (attempt + 1);
+          _log('retry',
+              'Rate limited, waiting ${wait.inSeconds}s (attempt ${attempt + 1}/$_maxRetries)');
+          await Future.delayed(wait);
+          continue;
+        }
+        rethrow;
+      }
+    }
+    throw Exception('Max retries exceeded');
+  }
+
+  // ────────────── Double-Pass Verification System ──────────────────
+
+  /// Pass 1: Full detailed analysis
+  /// Pass 2: Quick verification — "Is this really X?"
+  /// If mismatch → run a 3rd pass with stricter constraints.
+  Future<Map<String, dynamic>> _analyzeWithVerification(
+      Uint8List imageBytes) async {
+    // PASS 1 — Full analysis
+    _log('verify', '── PASS 1: Full analysis ──');
+    final result1 = await _callModel(imageBytes, _buildDetailedPrompt());
+
+    final name1 = (result1['name'] as String? ?? '').trim();
+    final type1 = (result1['type'] as String? ?? '').trim();
+
+    // PASS 2 — Quick verification
+    _log('verify', '── PASS 2: Verifying "$name1" ($type1) ──');
+    try {
+      final verifyResult =
+          await _callModel(imageBytes, _buildVerificationPrompt());
+      final name2 = (verifyResult['name'] as String? ?? '').trim();
+      final type2 = (verifyResult['type'] as String? ?? '').trim();
+
+      // Also compare scientific names for stronger verification
+      final sci1 = (result1['scientificName'] as String? ?? '').trim().toLowerCase();
+      final sci2 = (verifyResult['scientificName'] as String? ?? '').trim().toLowerCase();
+      final namesMatch = _fuzzyMatch(name1, name2);
+      final sciMatch = sci1.isNotEmpty && sci2.isNotEmpty && _fuzzyMatch(sci1, sci2);
+      final typesMatch = type1.toLowerCase() == type2.toLowerCase();
+
+      if (typesMatch && (namesMatch || sciMatch)) {
+        // Both passes agree — this is TRUE verification, no artificial manipulation
+        _log('verify', '✅ VERIFIED: "$name1" confirmed as "$name2"');
+        final conf = ((result1['confidence'] ?? 0.85) as num).toDouble();
+        // Keep original confidence - verification proves it's reliable as-is
+        result1['confidence'] = conf.clamp(0.0, 1.0);
+        result1['verified'] = true;
+        _validateFields(result1);
+        return result1;
+      }
+
+      if (!typesMatch) {
+        // Type disagree — PASS 3 with strict prompt
+        _log('verify',
+            '⚠️ TYPE MISMATCH: Pass1="$type1" Pass2="$type2" — running tiebreaker');
+        final result3 =
+            await _callModel(imageBytes, _buildTiebreakerPrompt());
+        result3['verified'] = true;
+        // Reduce confidence for tiebreaker results (inherently less certain)
+        final conf3 = ((result3['confidence'] ?? 0.75) as num).toDouble();
+        result3['confidence'] = (conf3 * 0.85).clamp(0.0, 0.90);
+        _validateFields(result3);
+        return result3;
+      }
+
+      // Same type, different name — significant accuracy concern
+      _log('verify',
+          '⚠️ NAME MISMATCH: Pass1="$name1" Pass2="$name2" — using more detailed result');
+      result1['verified'] = false; // NOT verified when names don't match
+      // Reduce confidence since passes disagreed on name
+      final conf = ((result1['confidence'] ?? 0.85) as num).toDouble();
+      result1['confidence'] = (conf * 0.75).clamp(0.0, 0.85);
+      _validateFields(result1);
+      return result1;
+    } catch (e) {
+      // Verification pass failed — still return Pass 1 but penalise confidence
+      _log('verify', 'Pass 2 failed ($e), using Pass 1 result (unverified)');
+      result1['verified'] = false;
+      final conf = ((result1['confidence'] ?? 0.85) as num).toDouble();
+      result1['confidence'] = (conf * 0.9).clamp(0.0, 0.90); // Cap at 0.90 when unverified
+      _validateFields(result1);
+      return result1;
+    }
+  }
+
+  /// Fuzzy match: are these roughly the same crop/soil name?
+  /// STRICTER than before — requires ≥60% word overlap AND the key
+  /// distinguishing word must match (e.g., "Sweet" alone won't match
+  /// "Sweet Potato" to "Sweet Corn").
+  bool _fuzzyMatch(String a, String b) {
+    final la = a.toLowerCase().trim();
+    final lb = b.toLowerCase().trim();
+    if (la == lb) return true;
+    if (la.contains(lb) || lb.contains(la)) return true;
+
+    // Check word overlap — need ≥60% of the LARGER set to match
+    final wordsA = la.split(RegExp(r'[\s,;()]+'))
+        .where((w) => w.length > 2) // ignore tiny words like "of", "in"
+        .toSet();
+    final wordsB = lb.split(RegExp(r'[\s,;()]+'))
+        .where((w) => w.length > 2)
+        .toSet();
+    if (wordsA.isEmpty || wordsB.isEmpty) return false;
+    final overlap = wordsA.intersection(wordsB);
+    final maxLen = wordsA.length > wordsB.length ? wordsA.length : wordsB.length;
+    return overlap.length >= (maxLen * 0.6).ceil();
+  }
+
+  /// Validate that key fields have real content, not placeholders.
+  /// STRICT validation - rejects poor quality responses entirely.
+  void _validateFields(Map<String, dynamic> data) {
+    final name = (data['name'] as String? ?? '').trim();
+    final sciName = (data['scientificName'] as String? ?? '').trim();
+    final basis = data['identificationBasis'];
+    final basisList = (basis is List) ? basis : [];
+    final description = (data['description'] as String? ?? '').trim();
+
+    // REJECT completely if name is clearly a placeholder
+    final rejectedNames = {'plant', 'crop', 'soil', 'vegetation', 'green plant', 'unknown crop', 'unknown soil', 'unknown', 'unidentified', 'unclear'};
+    if (rejectedNames.contains(name.toLowerCase())) {
+      throw Exception('Unable to identify with certainty. Image may be unclear, too dark, or not showing enough detail. Please try again with better lighting and clearer view.');
+    }
+
+    // REJECT if name contains generic phrases
+    final lowerName = name.toLowerCase();
+    if (lowerName.startsWith('unknown') || lowerName.startsWith('unidentified') || 
+        lowerName.contains('unclear') || lowerName.contains('cannot determine')) {
+      throw Exception('Unable to identify clearly. Please provide a clearer image with better focus on the plant/soil.');
+    }
+
+    int qualityIssues = 0;
+    if (sciName.isEmpty) qualityIssues++;
+    if (basisList.isEmpty || basisList.length < 2) qualityIssues++;
+    if (description.isEmpty || description.length < 20) qualityIssues++;
+
+    // Reduce confidence for missing supporting data (but don't reject)
+    if (qualityIssues > 0) {
+      final conf = ((data['confidence'] ?? 0.85) as num).toDouble();
+      final reduction = qualityIssues * 0.12; // More aggressive reduction
+      data['confidence'] = (conf - reduction).clamp(0.20, 0.95);
+      _log('validate', 'Quality issues=$qualityIssues, confidence reduced by ${(reduction * 100).toStringAsFixed(0)}%');
+    }
+  }
+
+  // ────────────────── Prompt Engineering (Best Accuracy) ───────────
+
+  /// PASS 1 — Detailed analysis with strict rules for maximum accuracy.
+  String _buildDetailedPrompt() {
+    return '''
+You are a senior agricultural scientist with 30+ years of experience in Indian agriculture.
+Analyze this image with EXTREME PRECISION. Your reputation and farmers' livelihoods depend on 100% accuracy.
+
+⚠️ ACCURACY MANDATE:
+- You will be PENALIZED for guessing or providing generic answers
+- You MUST only give specific identification when you can see clear distinguishing features
+- If truly unable to identify precisely, you MUST say so clearly with low confidence
+- NEVER fabricate data - only provide information you are certain about
+- Every detail you provide will be verified against scientific databases
+
+🔬 STEP-BY-STEP ANALYSIS PROCESS:
+1. EXAMINE the image quality — is it clear enough for precise identification?
+2. LOOK CAREFULLY at EVERY detail:
+   - Leaf: shape (oval/linear/lobed), margins (smooth/serrated), veins (parallel/netted), arrangement
+   - Stem: color (green/brown/red), texture (smooth/hairy), thickness
+   - Fruit/Flower/Grain: if visible, note size, color, shape
+   - Soil: color (red/black/brown/yellow), texture (clayey/sandy/loamy), moisture
+3. DETERMINE: CROP (living plant/vegetation) or SOIL (bare ground/earth)
+4. IDENTIFY using botanical/agricultural taxonomy — be MAXIMALLY SPECIFIC
+5. VERIFY by cross-checking AT LEAST 3 DISTINCT identifying features
+6. Rate CONFIDENCE using this STRICT scale:
+   - 0.90-1.0 = Can see 4+ unmistakable diagnostic features (e.g., unique leaf shape + flower + fruit)
+   - 0.75-0.89 = Can see 3 clear diagnostic features, minor features obscured
+   - 0.60-0.74 = Can see 2 diagnostic features, educated inference for the rest
+   - 0.40-0.59 = Can see 1-2 features but multiple species match, making best guess
+   - 0.20-0.39 = Very limited visual info, high uncertainty
+   - <0.20 = Cannot identify reliably, image too unclear/ambiguous
+
+🚫 ABSOLUTELY FORBIDDEN:
+- NEVER output "Unknown", "Unknown Crop", "Unidentified", "Unclear", "Cannot Determine"
+- NEVER use generic terms like "Plant", "Crop", "Vegetation", "Green Plant", "Soil" as the name
+- NEVER guess wildly when image is poor - use low confidence (0.3-0.5) instead
+- NEVER fabricate diseases, treatments, prices - only provide what you KNOW is accurate
+- If you cannot identify to species level, at least identify to genus or family with appropriate confidence
+
+✅ REQUIRED FOR HIGH CONFIDENCE (>0.75):
+- Identify to species level with binomial scientific name
+- List specific visual features used for identification
+- Provide verified agricultural data (not placeholder text)
+- Include the CORRECT Marathi name (मराठी नाव) - verify it's accurate
+
+Respond ONLY with valid JSON (no markdown fences, no explanation):
+
+FOR CROPS:
+{
+  "type": "crop",
+  "name": "Specific crop name in English",
+  "scientificName": "Latin binomial name",
+  "marathiName": "Crop name in Marathi/Devanagari script",
+  "confidence": 0.0 to 1.0,
+  "identificationBasis": ["Visual feature 1 used to identify", "Feature 2", "Feature 3"],
+  "characteristics": ["Growth characteristic 1", "Characteristic 2", "Characteristic 3"],
+  "season": "Growing season with months e.g. Kharif (June-October)",
+  "soilType": "Best soil type for this crop",
+  "waterNeeds": "Water requirement in mm or description",
+  "sowingTime": "Best sowing window with dates",
+  "harvestTime": "Expected harvest period with dates",
+  "yield": "Average yield per hectare in quintals",
+  "price": "Current MSP or market price in INR per quintal",
+  "description": "2-3 line scientific description of the crop",
+  "diseases": ["Disease 1 — symptoms & cause", "Disease 2 — symptoms & cause", "Disease 3 — symptoms & cause", "Disease 4 — symptoms & cause"],
+  "fertilizers": ["Fertilizer 1 — exact dosage per acre & timing", "Fertilizer 2 — dosage & timing", "Fertilizer 3 — dosage & timing"],
+  "pesticides": ["Pesticide 1 — dosage & application method", "Pesticide 2 — usage", "Pesticide 3 — usage"],
+  "wateringSchedule": "Detailed stage-wise irrigation schedule with critical stages"
+}
+
+FOR SOIL:
+{
+  "type": "soil",
+  "name": "Specific soil type in English",
+  "scientificName": "Soil taxonomy classification",
+  "marathiName": "Soil name in Marathi/Devanagari script",
+  "confidence": 0.0 to 1.0,
+  "identificationBasis": ["Visual feature 1 used to identify", "Feature 2", "Feature 3"],
+  "characteristics": ["Physical property 1", "Property 2", "Property 3"],
+  "phRange": "pH range e.g. 6.5 - 8.0",
+  "color": "Soil color with Munsell notation if possible",
+  "regions": "Specific regions in India where found",
+  "suitableCrops": "Comma-separated list of 8-10 suitable crops",
+  "description": "2-3 line scientific description of this soil type",
+  "fertilizers": ["Soil amendment 1 — dosage", "Amendment 2 — dosage", "Amendment 3 — dosage"],
+  "wateringSchedule": "Irrigation recommendation based on soil drainage properties"
+}
+''';
+  }
+
+  /// PASS 2 — Verification prompt (includes scientific name for cross-check).
+  String _buildVerificationPrompt() {
+    return '''
+You are an agricultural scientist. Identify this image with PRECISION.
+
+Rules:
+- If you see plants/leaves/fruits/flowers/grains → type = "crop"
+- If you see bare ground/earth/clay/sand → type = "soil"
+- Give the SPECIFIC species name, not a generic category
+- Include the scientific (Latin) name for cross-verification
+- Rate confidence honestly: >0.8 only if very certain
+
+Respond with JSON ONLY (no markdown, no explanation):
+{
+  "type": "crop" or "soil",
+  "name": "Specific English name",
+  "scientificName": "Latin binomial or soil classification",
+  "confidence": 0.0 to 1.0,
+  "keyFeatures": ["visual feature 1", "visual feature 2", "visual feature 3"]
+}
+''';
+  }
+
+  /// PASS 3 — Tiebreaker when passes disagree.
+  String _buildTiebreakerPrompt() {
+    return '''
+You are the world's top agricultural image analyst. This is a CRITICAL identification.
+
+Look at this image VERY CAREFULLY and determine:
+1. Is this showing a CROP/PLANT or SOIL/GROUND?
+2. What is the EXACT name?
+
+Think step by step:
+- What colors do you see? (green = likely crop, brown/red = likely soil)
+- Do you see leaves, stems, fruits? (= crop)
+- Do you see bare earth, clay, sand? (= soil)
+- What specific species or soil type?
+
+After careful analysis, respond with the SAME full JSON format:
+
+FOR CROPS:
+{
+  "type": "crop",
+  "name": "Specific crop name",
+  "scientificName": "Latin name",
+  "marathiName": "मराठी नाव",
+  "confidence": 0.0 to 1.0,
+  "identificationBasis": ["reason 1", "reason 2", "reason 3"],
+  "characteristics": ["trait 1", "trait 2", "trait 3"],
+  "season": "Growing season",
+  "soilType": "Best soil",
+  "waterNeeds": "Water needs",
+  "sowingTime": "Sowing period",
+  "harvestTime": "Harvest period",
+  "yield": "Yield per hectare",
+  "price": "MSP/Market price INR",
+  "description": "Brief description",
+  "diseases": ["Disease 1", "Disease 2", "Disease 3", "Disease 4"],
+  "fertilizers": ["Fertilizer 1", "Fertilizer 2", "Fertilizer 3"],
+  "pesticides": ["Pesticide 1", "Pesticide 2", "Pesticide 3"],
+  "wateringSchedule": "Irrigation schedule"
+}
+
+FOR SOIL:
+{
+  "type": "soil",
+  "name": "Specific soil type",
+  "scientificName": "Classification",
+  "marathiName": "मराठी नाव",
+  "confidence": 0.0 to 1.0,
+  "identificationBasis": ["reason 1", "reason 2", "reason 3"],
+  "characteristics": ["trait 1", "trait 2", "trait 3"],
+  "phRange": "pH range",
+  "color": "Color description",
+  "regions": "Where found in India",
+  "suitableCrops": "Suitable crops list",
+  "description": "Brief description",
+  "fertilizers": ["Amendment 1", "Amendment 2", "Amendment 3"],
+  "wateringSchedule": "Irrigation advice"
+}
+
+NO markdown. NO explanation. ONLY the JSON object.
+''';
+  }
+
+  // ────────────────── Model Call ────────────────────────────────────
+
+  Future<Map<String, dynamic>> _callModel(
+      Uint8List imageBytes, String prompt) async {
+    // Use backend proxy on web to bypass CORS
+    if (kIsWeb) {
+      _log('web', 'Using backend proxy for web platform');
+      try {
+        final backend = BackendApiService();
+        final result = await backend.analyzeImage(
+          imageBytes: imageBytes,
+          prompt: prompt,
+        );
+        _log('web', 'Backend response received');
+        return result;
+      } catch (e) {
+        _log('web-error', 'Backend call failed: $e');
+        rethrow;
+      }
+    }
+
+    // Direct API call for native platforms
+    final model = _model;
+    if (model == null) throw Exception('Model not initialised');
+
+    // Auto-detect MIME
+    String mimeType = 'image/jpeg';
+    if (imageBytes.length > 4) {
+      if (imageBytes[0] == 0x89 && imageBytes[1] == 0x50) {
+        mimeType = 'image/png';
+      } else if (imageBytes[0] == 0x52 && imageBytes[1] == 0x49) {
+        mimeType = 'image/webp';
+      } else if (imageBytes[0] == 0x47 && imageBytes[1] == 0x49) {
+        mimeType = 'image/gif';
+      }
+    }
+    _log('mime',
+        'Detected MIME: $mimeType (${imageBytes.length} bytes)');
+
+    final content = [
+      Content.multi([
+        TextPart(prompt),
+        DataPart(mimeType, imageBytes),
+      ])
+    ];
+
+    final response = await model
+        .generateContent(content)
+        .timeout(const Duration(seconds: 40),
+            onTimeout: () =>
+                throw Exception('Gemini API timed out after 40s'));
+    final raw = response.text ?? '';
+    _log('raw', 'Response length: ${raw.length}');
+
+    if (raw.trim().isEmpty) {
+      throw Exception('Empty response from Gemini');
+    }
+
+    return _parseResponse(raw);
+  }
+
+  // ────────────────── Response Parsing ──────────────────────────────
+
+  Map<String, dynamic> _parseResponse(String raw) {
+    var text = raw.trim();
+    if (text.startsWith('```json')) text = text.substring(7);
+    if (text.startsWith('```')) text = text.substring(3);
+    if (text.endsWith('```')) text = text.substring(0, text.length - 3);
+    text = text.trim();
+
+    final start = text.indexOf('{');
+    final end = text.lastIndexOf('}');
+    if (start == -1 || end == -1 || end <= start) {
+      throw Exception('No JSON object found in response');
+    }
+
+    final jsonStr = text.substring(start, end + 1);
+
+    Map<String, dynamic> data;
+    try {
+      data = jsonDecode(jsonStr) as Map<String, dynamic>;
+    } catch (e) {
+      _log('parse', 'jsonDecode failed: $e — falling back to regex');
+      return _parseResponseRegex(jsonStr);
+    }
+
+    final type = (data['type'] as String? ?? 'crop').toLowerCase();
+    final name = data['name'] as String?;
+    if (name == null || name.isEmpty) {
+      throw Exception('Missing name in response JSON');
+    }
+
+    final confidence =
+        ((data['confidence'] ?? 0.85) as num).toDouble().clamp(0.0, 1.0);
+
+    List<String> toStringList(dynamic v) {
+      if (v is List) return v.map((e) => e.toString()).toList();
+      return [];
+    }
+
+    String str(String key) => (data[key] as String? ?? '').trim();
+
+    final result = <String, dynamic>{
+      'type': type == 'soil' ? 'soil' : 'crop',
+      'name': name,
+      'scientificName': str('scientificName'),
+      'marathiName': str('marathiName'),
+      'confidence': confidence,
+      'identificationBasis': toStringList(data['identificationBasis']),
+      'characteristics': toStringList(data['characteristics']),
+      'diseases': toStringList(data['diseases']),
+      'fertilizers': toStringList(data['fertilizers']),
+      'pesticides': toStringList(data['pesticides']),
+      'wateringSchedule': str('wateringSchedule'),
+      'description': str('description'),
+    };
+
+    if (type != 'soil') {
+      result['season'] = str('season');
+      result['soilType'] = str('soilType');
+      result['waterNeeds'] = str('waterNeeds');
+      result['sowingTime'] = str('sowingTime');
+      result['harvestTime'] = str('harvestTime');
+      result['yield'] = str('yield');
+      result['price'] = str('price');
+    }
+
+    if (type == 'soil') {
+      result['phRange'] = str('phRange');
+      result['color'] = str('color');
+      result['regions'] = str('regions');
+      result['suitableCrops'] = str('suitableCrops');
+    }
+
+    _log('parsed', 'type=$type name=$name conf=$confidence');
+    return result;
+  }
+
+  /// Regex fallback parser for malformed JSON.
+  Map<String, dynamic> _parseResponseRegex(String jsonStr) {
+    String? extract(String pattern) =>
+        RegExp(pattern).firstMatch(jsonStr)?.group(1);
+
+    final type = extract(r'"type"\s*:\s*"([^"]+)"') ?? 'crop';
+    final name = extract(r'"name"\s*:\s*"([^"]+)"');
+    if (name == null) throw Exception('Missing name in response');
+
+    final conf = double.tryParse(
+            extract(r'"confidence"\s*:\s*([0-9.]+)') ?? '0.85') ??
+        0.85;
+
+    List<String> extractArray(String key) {
+      final items = <String>[];
+      final block = RegExp('"$key"\\s*:\\s*\\[(.*?)\\]', dotAll: true)
+          .firstMatch(jsonStr);
+      if (block != null) {
+        for (final m in RegExp(r'"([^"]+)"').allMatches(block.group(1)!)) {
+          items.add(m.group(1)!);
+        }
+      }
+      return items;
+    }
+
+    return {
+      'type': type.toLowerCase() == 'soil' ? 'soil' : 'crop',
+      'name': name,
+      'scientificName': extract(r'"scientificName"\s*:\s*"([^"]+)"') ?? '',
+      'marathiName': extract(r'"marathiName"\s*:\s*"([^"]+)"') ?? '',
+      'confidence': conf.clamp(0.0, 1.0),
+      'identificationBasis': extractArray('identificationBasis'),
+      'characteristics': extractArray('characteristics'),
+      'diseases': extractArray('diseases'),
+      'fertilizers': extractArray('fertilizers'),
+      'pesticides': extractArray('pesticides'),
+      'wateringSchedule':
+          extract(r'"wateringSchedule"\s*:\s*"([^"]+)"') ?? '',
+      'description': extract(r'"description"\s*:\s*"([^"]+)"') ?? '',
+      'season': extract(r'"season"\s*:\s*"([^"]+)"') ?? '',
+      'soilType': extract(r'"soilType"\s*:\s*"([^"]+)"') ?? '',
+      'waterNeeds': extract(r'"waterNeeds"\s*:\s*"([^"]+)"') ?? '',
+      'sowingTime': extract(r'"sowingTime"\s*:\s*"([^"]+)"') ?? '',
+      'harvestTime': extract(r'"harvestTime"\s*:\s*"([^"]+)"') ?? '',
+      'yield': extract(r'"yield"\s*:\s*"([^"]+)"') ?? '',
+      'price': extract(r'"price"\s*:\s*"([^"]+)"') ?? '',
+      'phRange': extract(r'"phRange"\s*:\s*"([^"]+)"') ?? '',
+      'color': extract(r'"color"\s*:\s*"([^"]+)"') ?? '',
+      'regions': extract(r'"regions"\s*:\s*"([^"]+)"') ?? '',
+      'suitableCrops': extract(r'"suitableCrops"\s*:\s*"([^"]+)"') ?? '',
+    };
+  }
+}

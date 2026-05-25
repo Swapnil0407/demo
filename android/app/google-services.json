@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "237282966335",
+    "project_id": "agridose-5d44d",
+    "storage_bucket": "agridose-5d44d.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:237282966335:android:57e572b8fe23eeb6ef318a",
+        "android_client_info": {
+          "package_name": "com.example.agridose"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBfEPvFG-Jj-f5QnmJfiVEz8MFxyQO3Lfg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

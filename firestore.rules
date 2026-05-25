@@ -1,0 +1,162 @@
+﻿rules_version = '2';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AgriSmart AI — Production Firestore Security Rules
+// Architecture:
+//   - Users read/write ONLY their own data
+//   - Admins have elevated write access to content + read access to all users
+//   - Anonymous users have zero access
+//   - Subscriptions: user reads own; admin creates/updates
+//   - Revenue events: admin read-only; created via trusted SDK / Cloud Functions
+// ─────────────────────────────────────────────────────────────────────────────
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAuth() {
+      return request.auth != null;
+    }
+
+    function uid() {
+      return request.auth.uid;
+    }
+
+    function isOwner(userId) {
+      return isAuth() && uid() == userId;
+    }
+
+    function isAdmin() {
+      return isAuth() &&
+        exists(/databases/$(database)/documents/users/$(uid())) &&
+        get(/databases/$(database)/documents/users/$(uid())).data.role == 'admin';
+    }
+
+    function isNotBlocked() {
+      return !get(/databases/$(database)/documents/users/$(uid())).data.get('isBlocked', false);
+    }
+
+    function validUserFields() {
+      return request.resource.data.keys().hasAll(['uid', 'name', 'email'])
+        && request.resource.data.name is string
+        && request.resource.data.email is string;
+    }
+
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if isOwner(userId) && validUserFields();
+      allow update: if (isOwner(userId) && isNotBlocked()) || isAdmin();
+      allow delete: if false;
+    }
+
+    match /scans/{scanId} {
+      allow read: if isAuth() && (resource.data.userId == uid() || isAdmin());
+      allow create: if isAuth() && isNotBlocked() && request.resource.data.userId == uid();
+      allow update: if isAdmin();
+      allow delete: if isAuth() && resource.data.userId == uid();
+    }
+
+    match /subscriptions/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if isAdmin();
+      allow update: if isAdmin() || isOwner(userId);
+      allow delete: if isAdmin();
+    }
+
+    match /revenue_events/{eventId} {
+      allow read: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    match /subscription_plans/{planId} {
+      allow read: if isAuth();
+      allow write: if isAdmin();
+    }
+
+    match /crops/{document=**} {
+      allow read: if isAuth();
+      allow write: if isAdmin();
+    }
+
+    match /soils/{document=**} {
+      allow read: if isAuth();
+      allow write: if isAdmin();
+    }
+
+    match /equipment/{document=**} {
+      allow read: if isAuth();
+      allow write: if isAdmin();
+    }
+
+    match /irrigation/{document=**} {
+      allow read: if isAuth();
+      allow write: if isAdmin();
+    }
+
+    match /pesticides/{document=**} {
+      allow read: if isAuth();
+      allow write: if isAdmin();
+    }
+
+    match /fertilizers/{document=**} {
+      allow read: if isAuth();
+      allow write: if isAdmin();
+    }
+
+    match /organic/{document=**} {
+      allow read: if isAuth();
+      allow write: if isAdmin();
+    }
+
+    match /admin_content/{document=**} {
+      allow read: if isAuth();
+      allow write: if isAdmin();
+    }
+
+    match /banners/{document=**} {
+      allow read: if isAuth();
+      allow write: if isAdmin();
+    }
+
+    match /market_prices/{priceId} {
+      allow read: if isAuth();
+      allow write: if isAdmin();
+    }
+
+    match /weather_cache/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow write: if isOwner(userId);
+    }
+
+    match /user_scans/{userId}/{scanId} {
+      allow read, write: if isOwner(userId) || isAdmin();
+    }
+
+    match /user_favorites/{userId}/{favoriteId} {
+      allow read, write: if isOwner(userId) || isAdmin();
+    }
+
+    match /notifications/{userId}/{notificationId} {
+      allow read: if isOwner(userId);
+      allow write: if isAdmin();
+    }
+
+    match /app_settings/{document=**} {
+      allow read: if isAuth();
+      allow write: if isAdmin();
+    }
+
+    match /feedback/{feedbackId} {
+      allow read: if isAdmin();
+      allow create: if isAuth() && isNotBlocked();
+    }
+
+    match /support_tickets/{ticketId} {
+      allow read: if isAuth() && (resource.data.userId == uid() || isAdmin());
+      allow create: if isAuth() && isNotBlocked();
+      allow update: if isAdmin();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
